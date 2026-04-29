@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ECS Cluster, Task Definition, Service with ASG capacity provider
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: tdih
+  BucketSuffix:
+    Type: String
+    Description: Suffix used when creating S3 buckets (e.g. last 6 digits of account ID)
+  AppBaseUrl:
+    Type: String
+    Description: Full public URL of the app (e.g. https://yourdomain.com)
+  EmailFrom:
+    Type: String
+    Description: Verified SES sender address
+  AWSRegion:
+    Type: String
+    Default: eu-central-1
+  BedrockModelId:
+    Type: String
+    Default: eu.anthropic.claude-3-5-sonnet-20240620-v1:0
+  Environment:
+    Type: String
+    Default: production
+    AllowedValues: [production, dev, qua]
+  # ECS task sizing
+  TaskCPU:
+    Type: String
+    Default: '1024'
+  TaskMemory:
+    Type: String
+    Default: '2048'
+  DesiredCount:
+    Type: Number
+    Default: 1
+  MinCapacity:
+    Type: Number
+    Default: 1
+  MaxCapacity:
+    Type: Number
+    Default: 4
+
+Resources:
+  # ─── IAM Roles ──────────────────────────────────────────────────────────────
+
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-ecs-execution-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: SecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - ssm:GetParameters
+                Resource:
+                  - !ImportValue
+                    Fn::Sub: ${ProjectName}-AppSecretsArn
+                  - !ImportValue
+                    Fn::Sub: ${ProjectName}-DBSecretArn
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-ecs-task-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:HeadObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub
+                    - arn:aws:s3:::${Bucket}
+                    - Bucket: !ImportValue
+                        Fn::Sub: ${ProjectName}-ToolFilesBucketName
+                  - !Sub
+                    - arn:aws:s3:::${Bucket}/*
+                    - Bucket: !ImportValue
+                        Fn::Sub: ${ProjectName}-ToolFilesBucketName
+                  - !Sub
+                    - arn:aws:s3:::${Bucket}
+                    - Bucket: !ImportValue
+                        Fn::Sub: ${ProjectName}-AIKnowledgeBucketName
+                  - !Sub
+                    - arn:aws:s3:::${Bucket}/*
+                    - Bucket: !ImportValue
+                        Fn::Sub: ${ProjectName}-AIKnowledgeBucketName
+                  - !Sub
+                    - arn:aws:s3:::${Bucket}
+                    - Bucket: !ImportValue
+                        Fn::Sub: ${ProjectName}-ToolFrontendBucketName
+                  - !Sub
+                    - arn:aws:s3:::${Bucket}/*
+                    - Bucket: !ImportValue
+                        Fn::Sub: ${ProjectName}-ToolFrontendBucketName
+        - PolicyName: SESAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ses:SendEmail
+                  - ses:SendRawEmail
+                  - sesv2:SendEmail
+                Resource: '*'
+        - PolicyName: BedrockAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource: !Sub arn:aws:bedrock:${AWSRegion}::foundation-model/*
+        - PolicyName: CloudWatchLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  # ─── CloudWatch Log Group ────────────────────────────────────────────────────
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${ProjectName}
+      RetentionInDays: 30
+
+  # ─── ECS Cluster ─────────────────────────────────────────────────────────────
+
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub ${ProjectName}-cluster
+      CapacityProviders:
+        - FARGATE
+        - FARGATE_SPOT
+      DefaultCapacityProviderStrategy:
+        - CapacityProvider: FARGATE
+          Weight: 1
+          Base: 1
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+  # ─── Task Definition ─────────────────────────────────────────────────────────
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${ProjectName}-app
+      NetworkMode: awsvpc
+      RequiresCompatibilities:
+        - FARGATE
+      Cpu: !Ref TaskCPU
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ECSTaskExecutionRole.Arn
+      TaskRoleArn: !GetAtt ECSTaskRole.Arn
+      ContainerDefinitions:
+        - Name: !Sub ${ProjectName}-app
+          Image: !Sub
+            - ${ECRUri}:latest
+            - ECRUri: !ImportValue
+                Fn::Sub: ${ProjectName}-ECRRepositoryUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+          Environment:
+            - Name: PORT
+              Value: '3000'
+            - Name: ENVIRONMENT
+              Value: !Ref Environment
+            - Name: APP_BASE_URL
+              Value: !Ref AppBaseUrl
+            - Name: AWS_REGION
+              Value: !Ref AWSRegion
+            - Name: EMAIL_FROM
+              Value: !Ref EmailFrom
+            - Name: BEDROCK_MODEL_ID
+              Value: !Ref BedrockModelId
+            - Name: TOOL_FRONTEND_LOCAL_PROXY
+              Value: 'false'
+            - Name: RECAPTCHA_ACTIVE
+              Value: 'false'
+            - Name: RECAPTCHA_V2_SECRET
+              Value: 'disabled'
+            - Name: RECAPTCHA_V2_SITE_KEY
+              Value: 'disabled'
+            - Name: RECAPTCHA_V3_SECRET
+              Value: 'disabled'
+            - Name: RECAPTCHA_V3_SITE_KEY
+              Value: 'disabled'
+            - Name: POSTGRES_NOTICES_ENABLED
+              Value: 'false'
+            - Name: MAX_FILE_SIZE
+              Value: '10000000'
+            - Name: MAX_CONCURRENT_DOCUMENT_UPLOADS
+              Value: '30'
+            - Name: EXPERIMENTAL
+              Value: 'false'
+            - Name: DEFAULT_TIMEZONE
+              Value: 'Europe/Rome'
+            - Name: LANDING_DOMAIN_WHITELIST
+              Value: 'gosapteam.com'
+            - Name: DB_MIGRATIONS_PATH
+              Value: '/app/migrations'
+            - Name: TOOL_FILES_BUCKET_NAME
+              Value: !Sub ${ProjectName}-tool-files-${BucketSuffix}
+            - Name: AI_KNOWLEDGE_BUCKET_NAME
+              Value: !Sub ${ProjectName}-ai-knowledge-${BucketSuffix}
+            - Name: TOOL_FRONTEND_BUCKET_NAME
+              Value: !Sub ${ProjectName}-tool-frontend-${BucketSuffix}
+          Secrets:
+            # From app secrets
+            - Name: SESSION_SECRET
+              ValueFrom: !Sub
+                - '${SecretArn}:SESSION_SECRET::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-AppSecretsArn
+            - Name: JWT_SECRET
+              ValueFrom: !Sub
+                - '${SecretArn}:JWT_SECRET::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-AppSecretsArn
+            - Name: AUTH_USER_PASSWORD_PEPPER
+              ValueFrom: !Sub
+                - '${SecretArn}:AUTH_USER_PASSWORD_PEPPER::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-AppSecretsArn
+            - Name: GEMINI_API_KEY
+              ValueFrom: !Sub
+                - '${SecretArn}:GEMINI_API_KEY::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-AppSecretsArn
+            # From RDS secret
+            - Name: POSTGRES_HOST
+              ValueFrom: !Sub
+                - '${SecretArn}:host::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-DBSecretArn
+            - Name: POSTGRES_PORT
+              ValueFrom: !Sub
+                - '${SecretArn}:port::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-DBSecretArn
+            - Name: POSTGRES_USER
+              ValueFrom: !Sub
+                - '${SecretArn}:username::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-DBSecretArn
+            - Name: POSTGRES_PASSWORD
+              ValueFrom: !Sub
+                - '${SecretArn}:password::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-DBSecretArn
+            - Name: POSTGRES_DB
+              ValueFrom: !Sub
+                - '${SecretArn}:dbname::'
+                - SecretArn: !ImportValue
+                    Fn::Sub: ${ProjectName}-DBSecretArn
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - 'wget -q -O /dev/null http://localhost:3000/api/health || exit 1'
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 60
+
+  # ─── ECS Service ─────────────────────────────────────────────────────────────
+
+  ECSService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub ${ProjectName}-service
+      Cluster: !Ref ECSCluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !ImportValue
+              Fn::Sub: ${ProjectName}-EcsSecurityGroupId
+          Subnets:
+            - !ImportValue
+              Fn::Sub: ${ProjectName}-PrivateSubnet1Id
+            - !ImportValue
+              Fn::Sub: ${ProjectName}-PrivateSubnet2Id
+      LoadBalancers:
+        - ContainerName: !Sub ${ProjectName}-app
+          ContainerPort: 3000
+          TargetGroupArn: !ImportValue
+            Fn::Sub: ${ProjectName}-TargetGroupArn
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 50
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: false
+          Rollback: false
+      HealthCheckGracePeriodSeconds: 60
+      EnableECSManagedTags: true
+      PropagateTags: SERVICE
+
+  # ─── Auto Scaling ─────────────────────────────────────────────────────────────
+
+  AutoScalingTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      MaxCapacity: !Ref MaxCapacity
+      MinCapacity: !Ref MinCapacity
+      ResourceId: !Sub service/${ECSCluster}/${ECSService.Name}
+      RoleARN: !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/ecs.application-autoscaling.amazonaws.com/AWSServiceRoleForApplicationAutoScaling_ECSService
+      ScalableDimension: ecs:service:DesiredCount
+      ServiceNamespace: ecs
+
+  ScaleOutPolicy:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: !Sub ${ProjectName}-cpu-scale-out
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref AutoScalingTarget
+      TargetTrackingScalingPolicyConfiguration:
+        TargetValue: 70.0
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+Outputs:
+  ClusterName:
+    Value: !Ref ECSCluster
+    Export:
+      Name: !Sub ${ProjectName}-ClusterName
+
+  ServiceName:
+    Value: !GetAtt ECSService.Name
+    Export:
+      Name: !Sub ${ProjectName}-ServiceName
+
+  TaskDefinitionArn:
+    Value: !Ref TaskDefinition
+    Export:
+      Name: !Sub ${ProjectName}-TaskDefinitionArn

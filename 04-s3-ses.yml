@@ -1,0 +1,115 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: S3 buckets and SES configuration
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: tdih
+  EmailFrom:
+    Type: String
+    Description: Verified sender address for SES (e.g. noreply@yourdomain.com)
+  # Suffix to make bucket names globally unique
+  BucketSuffix:
+    Type: String
+    Description: Short unique suffix appended to bucket names (e.g. account ID last 6 digits)
+
+Resources:
+  # ─── S3 Buckets ─────────────────────────────────────────────────────────────
+
+  ToolFilesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${ProjectName}-tool-files-${BucketSuffix}
+      VersioningConfiguration:
+        Status: Suspended
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-tool-files
+
+  AIKnowledgeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${ProjectName}-ai-knowledge-${BucketSuffix}
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ['*']
+            AllowedMethods: [GET, PUT, POST, DELETE, HEAD]
+            AllowedOrigins: ['*']
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUpload
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-ai-knowledge
+
+  ToolFrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${ProjectName}-tool-frontend-${BucketSuffix}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Name
+          Value: !Sub ${ProjectName}-tool-frontend
+
+  # ─── SES Email Identity ──────────────────────────────────────────────────────
+  # NOTE: After deploying this stack, go to SES → Verified identities and
+  # add the DKIM DNS records to GoDaddy. Then request production access
+  # to move out of sandbox (SES → Account dashboard → Request production access).
+  SESEmailIdentity:
+    Type: AWS::SES::EmailIdentity
+    Properties:
+      EmailIdentity: !Ref EmailFrom
+
+Outputs:
+  ToolFilesBucketName:
+    Value: !Ref ToolFilesBucket
+    Export:
+      Name: !Sub ${ProjectName}-ToolFilesBucketName
+
+  AIKnowledgeBucketName:
+    Value: !Ref AIKnowledgeBucket
+    Export:
+      Name: !Sub ${ProjectName}-AIKnowledgeBucketName
+
+  ToolFrontendBucketName:
+    Value: !Ref ToolFrontendBucket
+    Export:
+      Name: !Sub ${ProjectName}-ToolFrontendBucketName
